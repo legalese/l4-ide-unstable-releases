@@ -53,6 +53,11 @@ on:
         required: false
         default: ""
         type: string
+      mac_runner_label:
+        description: "Build the darwin-arm64 leg on the self-hosted just-in-time runner carrying this label (printed by homelab's shelf-jit.sh on nye). Empty: GitHub's hosted macos-latest."
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: unstable-prerelease
@@ -89,6 +94,18 @@ jobs:
       built_at: ${{ steps.plan.outputs.built_at }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
+      # A label that is not one shelf-jit.sh prints (a pasted line, a typo) would
+      # leave the Mac leg queued for a runner nobody holds, holding this
+      # workflow's concurrency group for about a day; refuse it here instead.
+      - name: Check the self-hosted runner label
+        env:
+          LABEL: ${{ inputs.mac_runner_label }}
+        run: |
+          if [ -n "$LABEL" ] && ! printf '%s' "$LABEL" | grep -Eq '^shelf-[0-9a-f]{12}$'; then
+            echo "::error::mac_runner_label must be the line shelf-jit.sh prints (shelf- and 12 hex digits), or empty."
+            exit 1
+          fi
+
       # Guard first, checkout second: a `main` dispatch should cost nothing.
       - name: Refuse to build main
         env:
@@ -195,7 +212,14 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: resolve
-    runs-on: ${{ matrix.runs-on }}
+    # The Mac leg goes to a self-hosted just-in-time runner (nye or rosegold) when
+    # mac_runner_label is given: hosted macOS arm64 runners were not acquired on
+    # four attempts on 2026-12-14 and 15 ("not acquired by Runner of type hosted").
+    # That runner carries only this label, random per cut, and exists only for the
+    # cut; this repo is public, and the label shows in the run once dispatched, so
+    # the gate on a fork PR's workflow is still the repo's fork-PR approval policy.
+    # Never re-run a self-hosted Mac leg: dispatch a new run with a new label.
+    runs-on: ${{ (matrix.platform == 'darwin-arm64' && inputs.mac_runner_label != '') && inputs.mac_runner_label || matrix.runs-on }}
     strategy:
       fail-fast: false
       matrix:
@@ -273,9 +297,15 @@ jobs:
       # and this is a different repo. First run per platform is a cold
       # Haskell build (~21-24 min, measured by the ancestor's runs); runs
       # inside a 7-day window of the last one restore warm (~6-7 min).
-      # The runner image is in the key: a store built on one image (say
-      # ubuntu 26.04, glibc 2.43) must not be restored on another.
+      # The runner label is in the key: a store built on one image (say
+      # ubuntu 26.04, glibc 2.43) must not be restored on another. A `-latest`
+      # label stays the same when its image moves, so this separates images
+      # only for a pinned label such as ubuntu-24.04.
+      # Not on the self-hosted leg: its store persists on the Mac between cuts,
+      # and its path differs from the hosted one, so a hosted cache would never
+      # restore there while each save spent this repo's cache budget.
       - name: Cache cabal store
+        if: matrix.platform != 'darwin-arm64' || inputs.mac_runner_label == ''
         uses: actions/cache@v5
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
@@ -308,7 +338,13 @@ jobs:
             echo "L4_BUILD_DATE=${BUILT_AT%% *}"
           } >> "$GITHUB_ENV"
 
+      # MACOSX_DEPLOYMENT_TARGET pins the minimum macOS the binaries ask for
+      # (LC_BUILD_VERSION minos) to what the hosted macos-latest gave on
+      # 2026-12-15 (minos 26.0), so a build on a newer self-hosted Mac does not
+      # raise it. Other platforms ignore it.
       - name: Build l4 and jl4-lsp
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "26.0"
         run: cabal build exe:l4 exe:jl4-lsp
 
       # The archive extracts to a directory of its own name — `tar -xzf
@@ -385,6 +421,20 @@ jobs:
           set -euo pipefail
           L4B="stage/${DIR}/l4${{ matrix.exe }}"
           LSPB="stage/${DIR}/jl4-lsp${{ matrix.exe }}"
+
+          # A darwin-arm64 archive must hold arm64 code that asks for macOS 26.0
+          # at most: a build on a self-hosted Mac under Rosetta, or one that
+          # ignored MACOSX_DEPLOYMENT_TARGET, would pass the run checks below on
+          # the machine that built it.
+          if [ "${{ matrix.platform }}" = "darwin-arm64" ]; then
+            for B in "$L4B" "$LSPB"; do
+              ARCHS=$(lipo -archs "$B")
+              MINOS=$(otool -l "$B" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')
+              echo "$B: archs $ARCHS, minos $MINOS"
+              [ "$ARCHS" = arm64 ] || { echo "::error::$B is $ARCHS, not arm64"; exit 1; }
+              [ "$MINOS" = 26.0 ] || { echo "::error::$B asks for macOS $MINOS, not 26.0"; exit 1; }
+            done
+          fi
 
           # Workspace-relative scratch files on purpose: $RUNNER_TEMP is a
           # backslashed Windows path, and backslashes are escapes in bash.

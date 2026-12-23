@@ -1,6 +1,15 @@
 # Unstable prerelease: standalone `l4` + `jl4-lsp` binaries, built from
 # legalese/l4-ide's `unstable` branch and published to THIS repo's releases.
 #
+# `jl4-lsp` is a program of its own at some commits and part of `l4` at others.
+# From l4-ide's #1246 (merged to main on 2026-12-23) the language server is the
+# command `l4 lsp`, `l4` started under the name `jl4-lsp` is the old program, and
+# no cabal file builds an executable `jl4-lsp`; `unstable` has that from the
+# merge of main that brings #1246 in, and before it `unstable` builds both. The
+# `resolve` job reads which from the cabal files of the commit, each build leg
+# asks cabal and fails if cabal says otherwise, the archive carries a `jl4-lsp`
+# either way (built, or a copy of `l4`), and the release text says which.
+#
 # ---------------------------------------------------------------------------
 # WHY THIS LIVES HERE AND NOT IN l4-ide
 #
@@ -103,6 +112,7 @@ jobs:
       built_at: ${{ steps.plan.outputs.built_at }}
       date: ${{ steps.plan.outputs.date }}
       publish: ${{ steps.plan.outputs.publish }}
+      lsp_shape: ${{ steps.shape.outputs.shape }}
     steps:
       # A label that is not one shelf-jit.sh prints (a pasted line, a typo) would
       # leave the Mac leg queued for a runner nobody holds, holding this
@@ -136,6 +146,26 @@ jobs:
           repository: legalese/l4-ide
           ref: ${{ inputs.ref || 'unstable' }}
           fetch-depth: 1
+
+      # Is the language server a program of its own (`program`: an executable
+      # `jl4-lsp` in a cabal file) or part of `l4` (`l4-copy`: none, so the
+      # archive's `jl4-lsp` is a copy of `l4`)? Read from the cabal files of the
+      # commit, once, so that the three build legs and the release text say the
+      # same. A commit without an executable `l4` is refused: there would be
+      # nothing to copy.
+      - name: Which program is the language server
+        id: shape
+        run: |
+          set -euo pipefail
+          has() { grep -rqE "^executable[[:space:]]+$1([[:space:]]|\$)" --include='*.cabal' .; }
+          if ! has l4; then
+            echo "::error::No cabal file of this commit declares an executable called l4: refusing to guess what to build."
+            exit 1
+          fi
+          if has jl4-lsp; then SHAPE=program; else SHAPE=l4-copy; fi
+          echo "shape=$SHAPE" >> "$GITHUB_OUTPUT"
+          echo "language server: $SHAPE"
+          echo "| language server | \`$SHAPE\` |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compute commit, tag and publish decision
         id: plan
@@ -260,6 +290,10 @@ jobs:
       run:
         shell: bash
 
+    env:
+      # `program` or `l4-copy`: see the `resolve` job.
+      LSP_SHAPE: ${{ needs.resolve.outputs.lsp_shape }}
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -297,7 +331,23 @@ jobs:
         run: |
           cabal update
           cabal configure --disable-tests --disable-documentation
-          cabal build exe:l4 exe:jl4-lsp --dry-run
+          # Is there a program called jl4-lsp at this commit? Ask cabal, and
+          # require its answer to be the one `resolve` read from the cabal files.
+          # No text of cabal's is matched: its wording for an unknown target is
+          # not stable (one cabal calls it an internal error in target matching),
+          # its exit status is.
+          if cabal build exe:jl4-lsp --dry-run > lsp-probe.txt 2>&1; then CABAL_SAYS=program; else CABAL_SAYS=l4-copy; fi
+          if [ "$CABAL_SAYS" != "$LSP_SHAPE" ]; then
+            cat lsp-probe.txt
+            echo "::error::The cabal files say the language server is '$LSP_SHAPE', and cabal's answer for exe:jl4-lsp is '$CABAL_SAYS'. Not guessing which is right: a dry run that failed for another reason shows above."
+            exit 1
+          fi
+          echo "jl4-lsp: $LSP_SHAPE (cabal agrees)"
+          if [ "$LSP_SHAPE" = program ]; then
+            cabal build exe:l4 exe:jl4-lsp --dry-run
+          else
+            cabal build exe:l4 --dry-run
+          fi
 
       # This repo SAVES its own cache, unlike the l4-ide-hosted ancestor,
       # which was restore-only. The ancestor's two reasons no longer apply
@@ -356,7 +406,12 @@ jobs:
       - name: Build l4 and jl4-lsp
         env:
           MACOSX_DEPLOYMENT_TARGET: "26.0"
-        run: cabal build exe:l4 exe:jl4-lsp
+        run: |
+          if [ "$LSP_SHAPE" = program ]; then
+            cabal build exe:l4 exe:jl4-lsp
+          else
+            cabal build exe:l4
+          fi
 
       # The archive extracts to a directory of its own name — `tar -xzf
       # l4-<tag>-<platform>.tar.gz` yields `l4-<tag>-<platform>/`, never a
@@ -374,7 +429,18 @@ jobs:
           # the backslashed path cabal prints on Windows. GITHUB_WORKSPACE
           # contains no spaces on any runner image.
           cp $(cabal list-bin exe:l4)       "stage/${DIR}/l4${{ matrix.exe }}"
-          cp $(cabal list-bin exe:jl4-lsp)  "stage/${DIR}/jl4-lsp${{ matrix.exe }}"
+          if [ "$LSP_SHAPE" = program ]; then
+            cp $(cabal list-bin exe:jl4-lsp)  "stage/${DIR}/jl4-lsp${{ matrix.exe }}"
+            LSP_DESC="a program of its own, built from this commit"
+          else
+            # No program of that name at this commit. `l4` started under the name
+            # jl4-lsp is the language server (its main looks at the name it was
+            # started by), so the archive carries a copy of `l4` under that name
+            # for set-ups that start jl4-lsp. A copy and not a link: Windows
+            # unpacks no links. Each is stripped and signed below on its own.
+            cp "stage/${DIR}/l4${{ matrix.exe }}" "stage/${DIR}/jl4-lsp${{ matrix.exe }}"
+            LSP_DESC="a copy of l4 (at this commit the language server is part of l4: l4 lsp)"
+          fi
 
           # strip BEFORE codesign: stripping a Mach-O invalidates its signature.
           if [ "${{ matrix.platform }}" != "win32-x64" ]; then
@@ -401,6 +467,7 @@ jobs:
           source    ${SOURCE_REPO}
           commit    ${{ needs.resolve.outputs.sha }}
           ref       ${{ needs.resolve.outputs.ref }}
+          jl4-lsp   ${LSP_DESC}
           platform  ${{ matrix.platform }}
           ghc       ${{ steps.setup.outputs.ghc-version }}
           built     ${{ needs.resolve.outputs.built_at }}
@@ -450,6 +517,12 @@ jobs:
           # Workspace-relative scratch files on purpose: $RUNNER_TEMP is a
           # backslashed Windows path, and backslashes are escapes in bash.
           "$L4B" --help > smoke-l4-help.txt
+          # Not made to depend on the commit, as the language server's shape is,
+          # and on purpose: `export` is unstable's, and main's `l4` has no such
+          # subcommand (measured at main's tip on 2026-12-23), so this check
+          # fails at a commit of main, which is right: this shelf publishes
+          # unstable. A commit that predates `export` is what the check is
+          # there to refuse, and a condition on the commit would let it pass.
           if ! grep -q '^  export ' smoke-l4-help.txt; then
             echo "::error::The built l4 does not list an 'export' subcommand. Publishing it"
             echo "::error::would repeat the defect this release track exists to fix."
@@ -459,11 +532,38 @@ jobs:
           echo "l4 --help lists $(grep -c '^  [a-z]' smoke-l4-help.txt) subcommands, including export"
 
           "$LSPB" --help < /dev/null > smoke-lsp-help.txt
-          grep -q 'language server' smoke-lsp-help.txt || {
-            echo "::error::jl4-lsp --help did not identify itself as the language server."
-            cat smoke-lsp-help.txt
-            exit 1
-          }
+          if [ "$LSP_SHAPE" = program ]; then
+            grep -q 'language server' smoke-lsp-help.txt || {
+              echo "::error::jl4-lsp --help did not identify itself as the language server."
+              cat smoke-lsp-help.txt
+              exit 1
+            }
+          else
+            # The copy must start as the server because of its name. `l4 --help`
+            # says "language server" too (its `lsp` command), so that phrase proves
+            # nothing here: the server's own help says "The L4 language server" and
+            # has no `export` subcommand, which l4's lists.
+            if ! grep -q 'The L4 language server' smoke-lsp-help.txt || grep -q '^  export ' smoke-lsp-help.txt; then
+              echo "::error::The copy of l4 named jl4-lsp did not start as the language server (its --help is not the server's)."
+              cat smoke-lsp-help.txt
+              exit 1
+            fi
+          fi
+
+          # Whose account built it? The cabal store's path is compiled into the
+          # binary (the Paths_ module of each package that has data files), so a
+          # build on a person's own Mac carries that person's account name into a
+          # public download. Only the hosted runners' accounts and the shared
+          # folder may appear. `grep -a`, not `strings`, which Git Bash lacks.
+          for B in "$L4B" "$LSPB"; do
+            # A name counts only at the start of a path component: `home/.cabal`
+            # inside `gh-runner/home/.cabal` is no home folder.
+            NAMES="$(grep -aoE '(^|[^A-Za-z0-9._-])([Uu]sers[\\/]|/home/)[A-Za-z0-9_][A-Za-z0-9._-]*' "$B" | sed -E 's#^.*([Uu]sers[\\/]|/home/)##' | sort -u | grep -vE '^(runner|runneradmin|Shared)$' || true)"
+            if [ -n "$NAMES" ]; then
+              echo "::error::$B has a user's account name in it: $(echo $NAMES). Build it in a folder whose path does not have the name."
+              exit 1
+            fi
+          done
 
           # Prove the build names itself. `--version` must print this release's
           # tag, the l4-ide ref it was built from, the source commit and the
@@ -943,6 +1043,7 @@ jobs:
       - name: Compose the release body
         env:
           TAG: ${{ needs.resolve.outputs.tag }}
+          LSP_SHAPE: ${{ needs.resolve.outputs.lsp_shape }}
         run: |
           set -euo pipefail
           {
@@ -967,6 +1068,14 @@ jobs:
             echo ""
             echo "Each archive extracts to a directory of the same name, containing \`l4\`,"
             echo "\`jl4-lsp\`, a \`libraries/\` copy of the L4 standard library, and \`BUILD-INFO.txt\`."
+            echo ""
+            if [ "$LSP_SHAPE" = program ]; then
+              echo "At this commit \`jl4-lsp\` is a program of its own, built beside \`l4\`."
+            else
+              echo "At this commit the language server is part of \`l4\` (\`l4 lsp\`), and \`l4\` started under the name"
+              echo "\`jl4-lsp\` is that server, as the old program was. The \`jl4-lsp\` in each archive is therefore a copy of \`l4\`,"
+              echo "kept so that set-ups that start \`jl4-lsp\` go on working; new ones can run \`l4 lsp\`."
+            fi
             echo ""
             echo "| platform | archive |"
             echo "|----------|---------|"
